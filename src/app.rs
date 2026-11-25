@@ -1,6 +1,7 @@
-//! egui 界面：Tab 页（网卡管理 / 路由与脚本）+ 操作日志区。
+//! egui 界面：Tab 页（网卡管理 / 路由与脚本 / 性能监控）+ 操作日志区。
 //! - 网卡管理：表格（状态/IP/掩码/启停按钮）
 //! - 路由与脚本：选用用户维护的脚本来执行「路由刷新」；脚本通过添加/删除维护
+//! - 性能监控：各网卡实时上下行速率、累计流量与错误包、近 60 秒速率曲线
 //! - 底部：全局操作日志
 
 use std::time::{Duration, Instant};
@@ -10,6 +11,7 @@ use eframe::egui;
 use crate::log::{AppLogs, Sev};
 use crate::net::{list_adapters, physical_adapters, NetAdapter};
 use crate::netctl::{self, Op};
+use crate::perf::{fmt_bytes, fmt_rate, PerfMonitor, HISTORY_LEN};
 use crate::scripts::{self, ScriptItem};
 use crate::theme::{self, GREEN, ORANGE, RED, TEXT_MAIN, TEXT_SUB, UP_BLUE};
 
@@ -17,6 +19,7 @@ use crate::theme::{self, GREEN, ORANGE, RED, TEXT_MAIN, TEXT_SUB, UP_BLUE};
 enum AppTab {
     Net,
     Route,
+    Perf,
 }
 
 /// 一次待确认的操作。
@@ -47,6 +50,10 @@ pub struct NetApp {
     add_script: Option<AddScriptDlg>,
     /// 查看脚本弹窗（脚本名, 内容）
     view_script: Option<(String, String)>,
+    /// 性能监控：速率为零表示尚未完成第二次采样。
+    perf: PerfMonitor,
+    /// 性能监控曲线选中的接口名。
+    perf_selected: Option<String>,
 }
 
 impl Default for NetApp {
@@ -62,6 +69,8 @@ impl Default for NetApp {
             selected_script: None,
             add_script: None,
             view_script: None,
+            perf: PerfMonitor::new(),
+            perf_selected: None,
         }
     }
 }
@@ -570,6 +579,160 @@ impl NetApp {
         }
         ui.add_space(4.0);
     }
+
+    /// 性能监控 Tab：系统整体速率 + 各网卡速率/累计/错误 + 选中网卡 60 秒速率曲线。
+    fn ui_perf(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+
+        // 采样节拍由 update() 驱动，这里只消费结果。
+        let shown = physical_adapters(&self.adapters);
+        if self.perf_selected.is_none() {
+            self.perf_selected = shown.first().map(|a| a.name.clone());
+        }
+
+        let total = self.perf.total_rate();
+        ui.horizontal(|ui| {
+            ui.strong("系统整体");
+            ui.colored_label(UP_BLUE, format!("↓ {}", fmt_rate(total.rx_bps)));
+            ui.colored_label(ORANGE, format!("↑ {}", fmt_rate(total.tx_bps)));
+        });
+        ui.colored_label(
+            TEXT_SUB,
+            "每秒采样一次（仅物理网卡）；速率由系统累计计数按时间差分得出。",
+        );
+        ui.add_space(6.0);
+
+        egui::ScrollArea::vertical()
+            .max_height(240.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("perf")
+                    .striped(true)
+                    .min_col_width(60.0)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.strong("名称");
+                        ui.strong("友好名");
+                        ui.strong("下行速率");
+                        ui.strong("上行速率");
+                        ui.strong("接收累计");
+                        ui.strong("发送累计");
+                        ui.strong("错误包");
+                        ui.end_row();
+
+                        for a in &shown {
+                            let r = self.perf.rate(&a.name);
+                            let t = self.perf.totals(&a.name);
+                            let selected = self.perf_selected.as_deref() == Some(a.name.as_str());
+                            if ui
+                                .selectable_label(selected, egui::RichText::new(&a.name).monospace())
+                                .on_hover_text("点击查看该接口速率曲线")
+                                .clicked()
+                            {
+                                self.perf_selected = Some(a.name.clone());
+                            }
+                            ui.label(&a.friendly);
+                            ui.colored_label(UP_BLUE, fmt_rate(r.rx_bps));
+                            ui.colored_label(ORANGE, fmt_rate(r.tx_bps));
+                            ui.monospace(fmt_bytes(t.rx_bytes));
+                            ui.monospace(fmt_bytes(t.tx_bytes));
+                            let errs = t.errors();
+                            if errs > 0 {
+                                ui.colored_label(RED, errs.to_string());
+                            } else {
+                                ui.colored_label(TEXT_SUB, "0");
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+
+        if shown.is_empty() {
+            ui.colored_label(ORANGE, "未发现物理网卡，无法监控。");
+            return;
+        }
+
+        let Some(name) = self.perf_selected.clone() else {
+            return;
+        };
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.strong(format!("速率曲线 · {}（最近 60 秒）", name));
+            ui.colored_label(UP_BLUE, "— 下行");
+            ui.colored_label(ORANGE, "— 上行");
+        });
+        self.draw_sparkline(ui, &name);
+    }
+
+    /// 绘制指定接口最近 60 秒的上下行速率曲线（自绘，避免引入绘图库）。
+    fn draw_sparkline(&self, ui: &mut egui::Ui, name: &str) {
+        let (resp, painter) =
+            ui.allocate_painter(egui::vec2(ui.available_width(), 140.0), egui::Sense::hover());
+        let rect = resp.rect;
+        painter.rect_filled(rect, 6.0, theme::BG_CARD);
+        painter.rect_stroke(rect, 6.0, egui::Stroke::new(1.0_f32, theme::BORDER));
+
+        let history = match self.perf.history(name) {
+            Some(h) if !h.is_empty() => h,
+            _ => {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "等待采样…（首个 1 秒后出现）",
+                    egui::FontId::proportional(12.0),
+                    TEXT_SUB,
+                );
+                return;
+            }
+        };
+
+        let max = history
+            .iter()
+            .map(|(rx, tx)| rx.max(*tx))
+            .fold(1.0_f64, f64::max);
+
+        // 1/4、1/2、3/4 高度水平参考线。
+        let grid = egui::Stroke::new(1.0_f32, theme::BORDER);
+        for i in 1..4 {
+            let y = rect.top() + rect.height() * i as f32 / 4.0;
+            painter.line_segment(
+                [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+                grid,
+            );
+        }
+
+        let plot = rect.shrink(6.0);
+        let x_of = |i: usize| -> f32 {
+            plot.left() + plot.width() * i as f32 / (HISTORY_LEN - 1) as f32
+        };
+        let y_of = |v: f64| -> f32 {
+            plot.bottom() - (v / max).clamp(0.0, 1.0) as f32 * plot.height()
+        };
+        let down: Vec<egui::Pos2> = history
+            .iter()
+            .enumerate()
+            .map(|(i, (rx, _))| egui::pos2(x_of(i), y_of(*rx)))
+            .collect();
+        let up: Vec<egui::Pos2> = history
+            .iter()
+            .enumerate()
+            .map(|(i, (_, tx))| egui::pos2(x_of(i), y_of(*tx)))
+            .collect();
+        if down.len() >= 2 {
+            painter.add(egui::Shape::line(down, egui::Stroke::new(1.5_f32, UP_BLUE)));
+            painter.add(egui::Shape::line(up, egui::Stroke::new(1.5_f32, ORANGE)));
+        }
+
+        painter.text(
+            egui::pos2(plot.left(), plot.top()),
+            egui::Align2::LEFT_TOP,
+            format!("峰值 {}", fmt_rate(max)),
+            egui::FontId::proportional(11.0),
+            TEXT_SUB,
+        );
+    }
 }
 
 impl eframe::App for NetApp {
@@ -579,6 +742,9 @@ impl eframe::App for NetApp {
             self.refresh();
         }
 
+        // 性能监控采样：每 1s 一次（tick 内部按间隔节流）
+        self.perf.tick(Duration::from_secs(1));
+
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -586,6 +752,7 @@ impl eframe::App for NetApp {
                 ui.separator();
                 ui.selectable_value(&mut self.tab, AppTab::Net, "网卡管理");
                 ui.selectable_value(&mut self.tab, AppTab::Route, "路由与脚本");
+                ui.selectable_value(&mut self.tab, AppTab::Perf, "性能监控");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if is_root_shim() {
                         ui.colored_label(ORANGE, "管理员模式");
@@ -640,6 +807,7 @@ impl eframe::App for NetApp {
             match self.tab {
                 AppTab::Net => self.ui_net(ui),
                 AppTab::Route => self.ui_route(ui),
+                AppTab::Perf => self.ui_perf(ui),
             }
         });
 

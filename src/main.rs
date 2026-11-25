@@ -4,6 +4,7 @@ mod app;
 mod log;
 mod net;
 mod netctl;
+mod perf;
 mod scripts;
 mod theme;
 
@@ -69,6 +70,35 @@ fn main() -> eframe::Result<()> {
             );
         }
         println!("\n物理网卡 {} 个", net::physical_adapters(&all).len());
+        return Ok(());
+    }
+
+    // 命令行模式：--perf 间隔 1 秒采样两次，打印各物理网卡实时速率（无 GUI，便于验证）。
+    if std::env::args().nth(1).as_deref() == Some("--perf") {
+        let mut mon = perf::PerfMonitor::new();
+        mon.tick(std::time::Duration::ZERO); // 建立计数基线
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        mon.tick(std::time::Duration::from_secs(1));
+        let all = net::list_adapters();
+        for a in net::physical_adapters(&all) {
+            let r = mon.rate(&a.name);
+            let t = mon.totals(&a.name);
+            println!(
+                "{:<8} rx={:<12} tx={:<12} rx_total={:<12} tx_total={:<12} errors={}",
+                a.name,
+                perf::fmt_rate(r.rx_bps),
+                perf::fmt_rate(r.tx_bps),
+                perf::fmt_bytes(t.rx_bytes),
+                perf::fmt_bytes(t.tx_bytes),
+                t.errors(),
+            );
+        }
+        let total = mon.total_rate();
+        println!(
+            "\n系统整体 rx={} tx={}",
+            perf::fmt_rate(total.rx_bps),
+            perf::fmt_rate(total.tx_bps)
+        );
         return Ok(());
     }
 
