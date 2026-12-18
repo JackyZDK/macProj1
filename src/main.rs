@@ -7,6 +7,7 @@ mod netctl;
 mod perf;
 mod scripts;
 mod theme;
+mod weather;
 
 use eframe::egui;
 
@@ -99,6 +100,37 @@ fn main() -> eframe::Result<()> {
             perf::fmt_rate(total.rx_bps),
             perf::fmt_rate(total.tx_bps)
         );
+        return Ok(());
+    }
+
+    // 命令行模式：--weather [city] 拉取天气并打印（无 GUI；省略 city 则自动定位）。
+    if std::env::args().nth(1).as_deref() == Some("--weather") {
+        let city = std::env::args().nth(2).unwrap_or_default();
+        match weather::fetch(&city) {
+            Ok(rep) => {
+                println!("位置: {}", rep.location);
+                println!(
+                    "当前: {}°C {} 体感 {}°C 湿度 {}% 风 {} 观测 {}",
+                    rep.current.temp_c,
+                    rep.current.desc,
+                    rep.current.feels_like_c,
+                    rep.current.humidity,
+                    rep.current.wind,
+                    rep.current.observed
+                );
+                println!("\n未来 3 天:");
+                for d in &rep.daily {
+                    println!(
+                        "  {}  {:<6}  {}°C ~ {}°C  降雨 {}%",
+                        d.date, d.desc, d.min_c, d.max_c, d.rain_chance
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("ERROR: {}", e);
+                std::process::exit(1);
+            }
+        }
         return Ok(());
     }
 

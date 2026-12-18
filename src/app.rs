@@ -1,9 +1,11 @@
-//! egui 界面：Tab 页（网卡管理 / 路由与脚本 / 性能监控）+ 操作日志区。
+//! egui 界面：Tab 页（网卡管理 / 路由与脚本 / 性能监控 / 天气）+ 操作日志区。
 //! - 网卡管理：表格（状态/IP/掩码/启停按钮）
 //! - 路由与脚本：选用用户维护的脚本来执行「路由刷新」；脚本通过添加/删除维护
 //! - 性能监控：各网卡实时上下行速率、累计流量与错误包、近 60 秒速率曲线
+//! - 天气：当前天气 + 未来 3 天预报（wttr.in，可自动定位或输入城市）
 //! - 底部：全局操作日志
 
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -14,12 +16,14 @@ use crate::netctl::{self, Op};
 use crate::perf::{fmt_bytes, fmt_rate, PerfMonitor, HISTORY_LEN};
 use crate::scripts::{self, ScriptItem};
 use crate::theme::{self, GREEN, ORANGE, RED, TEXT_MAIN, TEXT_SUB, UP_BLUE};
+use crate::weather::{self, WeatherReport};
 
 #[derive(PartialEq, Clone, Copy)]
 enum AppTab {
     Net,
     Route,
     Perf,
+    Weather,
 }
 
 /// 一次待确认的操作。
@@ -35,6 +39,30 @@ struct AddScriptDlg {
     name: String,
     content: String,
     needs_root: bool,
+}
+
+/// 天气 Tab 状态：请求在后台线程执行，结果经 channel 回传。
+struct WeatherState {
+    /// 城市输入（空 = 按出口 IP 自动定位）
+    city: String,
+    report: Option<WeatherReport>,
+    error: Option<String>,
+    loading: bool,
+    rx: Option<Receiver<Result<WeatherReport, String>>>,
+    updated: Option<Instant>,
+}
+
+impl Default for WeatherState {
+    fn default() -> Self {
+        Self {
+            city: String::new(),
+            report: None,
+            error: None,
+            loading: false,
+            rx: None,
+            updated: None,
+        }
+    }
 }
 
 pub struct NetApp {
@@ -54,6 +82,8 @@ pub struct NetApp {
     perf: PerfMonitor,
     /// 性能监控曲线选中的接口名。
     perf_selected: Option<String>,
+    /// 天气 Tab 状态。
+    weather: WeatherState,
 }
 
 impl Default for NetApp {
@@ -71,6 +101,7 @@ impl Default for NetApp {
             view_script: None,
             perf: PerfMonitor::new(),
             perf_selected: None,
+            weather: WeatherState::default(),
         }
     }
 }
@@ -733,6 +764,149 @@ impl NetApp {
             TEXT_SUB,
         );
     }
+
+    /// 触发一次天气拉取（后台线程 + channel，避免阻塞 UI）。
+    fn fetch_weather(&mut self) {
+        if self.weather.loading {
+            return;
+        }
+        let city = self.weather.city.trim().to_string();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(weather::fetch(&city));
+        });
+        self.weather.rx = Some(rx);
+        self.weather.loading = true;
+        self.weather.error = None;
+        self.logs.push(
+            Sev::Info,
+            format!(
+                "拉取天气（{}）…",
+                if city.is_empty() { "自动定位" } else { &city }
+            ),
+        );
+    }
+
+    /// 轮询天气请求结果（每帧调用，完成后写回状态）。
+    fn poll_weather(&mut self) {
+        let Some(rx) = self.weather.rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(rep)) => {
+                self.logs.push(
+                    Sev::Info,
+                    format!(
+                        "天气已更新：{} {}°C {}",
+                        rep.location, rep.current.temp_c, rep.current.desc
+                    ),
+                );
+                self.weather.report = Some(rep);
+                self.weather.error = None;
+                self.weather.updated = Some(Instant::now());
+                self.weather.loading = false;
+            }
+            Ok(Err(e)) => {
+                self.logs.push(Sev::Error, format!("天气获取失败：{}", e));
+                self.weather.error = Some(e);
+                self.weather.loading = false;
+            }
+            Err(TryRecvError::Empty) => {
+                self.weather.rx = Some(rx);
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.weather.error = Some("天气请求线程异常退出".to_string());
+                self.weather.loading = false;
+            }
+        }
+    }
+
+    /// 天气 Tab：城市输入 + 当前天气 + 未来 3 天预报。
+    fn ui_weather(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+
+        // 首次进入自动拉取一次。
+        if self.weather.updated.is_none() && !self.weather.loading && self.weather.rx.is_none() {
+            self.fetch_weather();
+        }
+
+        ui.horizontal(|ui| {
+            ui.label("城市：");
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.weather.city)
+                    .hint_text("留空 = 自动定位")
+                    .desired_width(160.0),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                self.fetch_weather();
+            }
+            let btn = if self.weather.loading { "加载中…" } else { "刷新" };
+            if ui
+                .add_enabled(!self.weather.loading, theme::primary_button(btn))
+                .clicked()
+            {
+                self.fetch_weather();
+            }
+            if let Some(t) = self.weather.updated {
+                ui.colored_label(TEXT_SUB, format!("更新于 {} 秒前", t.elapsed().as_secs()));
+            }
+        });
+        ui.add_space(6.0);
+
+        if self.weather.loading {
+            ui.colored_label(TEXT_SUB, "正在从 wttr.in 获取天气…");
+        }
+        if let Some(err) = &self.weather.error {
+            ui.colored_label(RED, err);
+        }
+
+        let Some(rep) = self.weather.report.as_ref() else {
+            ui.colored_label(TEXT_SUB, "（暂无天气数据，点击「刷新」获取）");
+            return;
+        };
+
+        // —— 当前天气 ——
+        ui.horizontal(|ui| {
+            ui.heading(format!("{}°C", rep.current.temp_c));
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                ui.strong(&rep.current.desc);
+                ui.colored_label(
+                    TEXT_SUB,
+                    format!("{} · 观测时间 {}", rep.location, rep.current.observed),
+                );
+                ui.label(format!(
+                    "体感 {}°C ｜ 湿度 {}% ｜ 风 {}",
+                    rep.current.feels_like_c, rep.current.humidity, rep.current.wind
+                ));
+            });
+        });
+
+        // —— 未来 3 天 ——
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.strong("未来 3 天");
+        ui.add_space(4.0);
+        egui::Grid::new("weather_days")
+            .striped(true)
+            .min_col_width(70.0)
+            .spacing([16.0, 6.0])
+            .show(ui, |ui| {
+                ui.strong("日期");
+                ui.strong("天气");
+                ui.strong("温度");
+                ui.strong("降雨概率");
+                ui.end_row();
+                for d in &rep.daily {
+                    ui.monospace(&d.date);
+                    ui.label(&d.desc);
+                    ui.monospace(format!("{}°C ~ {}°C", d.min_c, d.max_c));
+                    ui.monospace(format!("{}%", d.rain_chance));
+                    ui.end_row();
+                }
+            });
+    }
 }
 
 impl eframe::App for NetApp {
@@ -745,6 +919,9 @@ impl eframe::App for NetApp {
         // 性能监控采样：每 1s 一次（tick 内部按间隔节流）
         self.perf.tick(Duration::from_secs(1));
 
+        // 天气请求结果回填（后台线程）
+        self.poll_weather();
+
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -753,6 +930,7 @@ impl eframe::App for NetApp {
                 ui.selectable_value(&mut self.tab, AppTab::Net, "网卡管理");
                 ui.selectable_value(&mut self.tab, AppTab::Route, "路由与脚本");
                 ui.selectable_value(&mut self.tab, AppTab::Perf, "性能监控");
+                ui.selectable_value(&mut self.tab, AppTab::Weather, "天气");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if is_root_shim() {
                         ui.colored_label(ORANGE, "管理员模式");
@@ -808,6 +986,7 @@ impl eframe::App for NetApp {
                 AppTab::Net => self.ui_net(ui),
                 AppTab::Route => self.ui_route(ui),
                 AppTab::Perf => self.ui_perf(ui),
+                AppTab::Weather => self.ui_weather(ui),
             }
         });
 
