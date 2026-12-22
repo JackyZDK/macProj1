@@ -6,6 +6,7 @@ mod net;
 mod netctl;
 mod perf;
 mod scripts;
+mod sysmon;
 mod theme;
 mod weather;
 
@@ -125,6 +126,36 @@ fn main() -> eframe::Result<()> {
                         d.date, d.desc, d.min_c, d.max_c, d.rain_chance
                     );
                 }
+            }
+            Err(e) => {
+                eprintln!("ERROR: {}", e);
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+
+    // 命令行模式：--sys 打印一次系统监控快照（无 GUI；CPU 采样约耗时 1 秒）。
+    if std::env::args().nth(1).as_deref() == Some("--sys") {
+        match sysmon::snapshot() {
+            Ok(s) => {
+                println!("CPU 使用率: {:.1}%", s.cpu_pct);
+                println!(
+                    "负载(1/5/15): {:.2} / {:.2} / {:.2}",
+                    s.load1, s.load5, s.load15
+                );
+                println!(
+                    "内存: {} / {}",
+                    perf::fmt_bytes(s.mem_used),
+                    perf::fmt_bytes(s.mem_total)
+                );
+                println!(
+                    "磁盘(/): {} / {}",
+                    perf::fmt_bytes(s.disk_used),
+                    perf::fmt_bytes(s.disk_total)
+                );
+                println!("运行时长: {}", sysmon::fmt_uptime(s.uptime_secs));
+                println!("进程数: {}", s.procs);
             }
             Err(e) => {
                 eprintln!("ERROR: {}", e);

@@ -1,8 +1,9 @@
-//! egui 界面：Tab 页（网卡管理 / 路由与脚本 / 性能监控 / 天气）+ 操作日志区。
+//! egui 界面：Tab 页（网卡管理 / 路由与脚本 / 性能监控 / 天气 / 系统监控）+ 操作日志区。
 //! - 网卡管理：表格（状态/IP/掩码/启停按钮）
 //! - 路由与脚本：选用用户维护的脚本来执行「路由刷新」；脚本通过添加/删除维护
 //! - 性能监控：各网卡实时上下行速率、累计流量与错误包、近 60 秒速率曲线
 //! - 天气：当前天气 + 未来 3 天预报（wttr.in，可自动定位或输入城市）
+//! - 系统监控：CPU/内存/磁盘占用、负载、运行时长、进程数
 //! - 底部：全局操作日志
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -15,6 +16,7 @@ use crate::net::{list_adapters, physical_adapters, NetAdapter};
 use crate::netctl::{self, Op};
 use crate::perf::{fmt_bytes, fmt_rate, PerfMonitor, HISTORY_LEN};
 use crate::scripts::{self, ScriptItem};
+use crate::sysmon::{self, SysSnapshot};
 use crate::theme::{self, GREEN, ORANGE, RED, TEXT_MAIN, TEXT_SUB, UP_BLUE};
 use crate::weather::{self, WeatherReport};
 
@@ -24,6 +26,7 @@ enum AppTab {
     Route,
     Perf,
     Weather,
+    Sys,
 }
 
 /// 一次待确认的操作。
@@ -65,6 +68,27 @@ impl Default for WeatherState {
     }
 }
 
+/// 系统监控 Tab 状态：每 2 秒后台采样一次。
+struct SysState {
+    snap: Option<SysSnapshot>,
+    error: Option<String>,
+    loading: bool,
+    rx: Option<Receiver<Result<SysSnapshot, String>>>,
+    last: Option<Instant>,
+}
+
+impl Default for SysState {
+    fn default() -> Self {
+        Self {
+            snap: None,
+            error: None,
+            loading: false,
+            rx: None,
+            last: None,
+        }
+    }
+}
+
 pub struct NetApp {
     adapters: Vec<NetAdapter>,
     show_all: bool,
@@ -84,6 +108,8 @@ pub struct NetApp {
     perf_selected: Option<String>,
     /// 天气 Tab 状态。
     weather: WeatherState,
+    /// 系统监控 Tab 状态。
+    sys: SysState,
 }
 
 impl Default for NetApp {
@@ -102,6 +128,7 @@ impl Default for NetApp {
             perf: PerfMonitor::new(),
             perf_selected: None,
             weather: WeatherState::default(),
+            sys: SysState::default(),
         }
     }
 }
@@ -771,9 +798,10 @@ impl NetApp {
             return;
         }
         let city = self.weather.city.trim().to_string();
+        let city_for_fetch = city.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(weather::fetch(&city));
+            let _ = tx.send(weather::fetch(&city_for_fetch));
         });
         self.weather.rx = Some(rx);
         self.weather.loading = true;
@@ -907,6 +935,145 @@ impl NetApp {
                 }
             });
     }
+
+    /// 到采样节拍时在后台线程采集一次系统快照。
+    fn tick_sys(&mut self) {
+        if self.sys.rx.is_some() {
+            return;
+        }
+        if let Some(t) = self.sys.last {
+            if t.elapsed() < Duration::from_secs(2) {
+                return;
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(sysmon::snapshot());
+        });
+        self.sys.rx = Some(rx);
+        self.sys.loading = true;
+    }
+
+    /// 轮询系统监控采样结果。
+    fn poll_sys(&mut self) {
+        let Some(rx) = self.sys.rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(snap)) => {
+                self.sys.snap = Some(snap);
+                self.sys.error = None;
+                self.sys.last = Some(Instant::now());
+                self.sys.loading = false;
+            }
+            Ok(Err(e)) => {
+                self.sys.error = Some(e);
+                self.sys.last = Some(Instant::now());
+                self.sys.loading = false;
+            }
+            Err(TryRecvError::Empty) => {
+                self.sys.rx = Some(rx);
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.sys.error = Some("系统监控采样线程异常退出".to_string());
+                self.sys.loading = false;
+            }
+        }
+    }
+
+    /// 系统监控 Tab：CPU/内存/磁盘进度条 + 负载、运行时长、进程数。
+    fn ui_sys(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.strong("系统监控");
+            if self.sys.loading {
+                ui.colored_label(TEXT_SUB, "采样中…");
+            }
+            if let Some(t) = self.sys.last {
+                ui.colored_label(
+                    TEXT_SUB,
+                    format!("更新于 {} 秒前（每 2 秒自动采样）", t.elapsed().as_secs()),
+                );
+            }
+        });
+        if let Some(err) = &self.sys.error {
+            ui.colored_label(RED, err);
+        }
+        let Some(s) = self.sys.snap.as_ref() else {
+            ui.colored_label(TEXT_SUB, "（等待首次采样…）");
+            return;
+        };
+        ui.add_space(6.0);
+
+        let bar = |ui: &mut egui::Ui, label: &str, ratio: f32, text: String| {
+            ui.label(label);
+            ui.add(
+                egui::ProgressBar::new(ratio.clamp(0.0, 1.0))
+                    .text(text)
+                    .desired_width(360.0),
+            );
+            ui.add_space(4.0);
+        };
+
+        bar(
+            ui,
+            "CPU 使用率",
+            (s.cpu_pct / 100.0) as f32,
+            format!("{:.1}%", s.cpu_pct),
+        );
+        let mem_ratio = if s.mem_total > 0 {
+            s.mem_used as f32 / s.mem_total as f32
+        } else {
+            0.0
+        };
+        bar(
+            ui,
+            "内存占用",
+            mem_ratio,
+            format!(
+                "{} / {}（{:.0}%）",
+                fmt_bytes(s.mem_used),
+                fmt_bytes(s.mem_total),
+                mem_ratio * 100.0
+            ),
+        );
+        let disk_ratio = if s.disk_total > 0 {
+            s.disk_used as f32 / s.disk_total as f32
+        } else {
+            0.0
+        };
+        bar(
+            ui,
+            "磁盘占用（/）",
+            disk_ratio,
+            format!(
+                "{} / {}（{:.0}%）",
+                fmt_bytes(s.disk_used),
+                fmt_bytes(s.disk_total),
+                disk_ratio * 100.0
+            ),
+        );
+
+        ui.add_space(6.0);
+        egui::Grid::new("sys_info")
+            .striped(true)
+            .min_col_width(140.0)
+            .spacing([16.0, 6.0])
+            .show(ui, |ui| {
+                ui.strong("负载（1 / 5 / 15 分钟）");
+                ui.monospace(format!(
+                    "{:.2} / {:.2} / {:.2}",
+                    s.load1, s.load5, s.load15
+                ));
+                ui.end_row();
+                ui.strong("运行时长");
+                ui.monospace(sysmon::fmt_uptime(s.uptime_secs));
+                ui.end_row();
+                ui.strong("进程数");
+                ui.monospace(s.procs.to_string());
+                ui.end_row();
+            });
+    }
 }
 
 impl eframe::App for NetApp {
@@ -922,6 +1089,10 @@ impl eframe::App for NetApp {
         // 天气请求结果回填（后台线程）
         self.poll_weather();
 
+        // 系统监控：结果回填 + 每 2 秒后台采样
+        self.poll_sys();
+        self.tick_sys();
+
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -931,6 +1102,7 @@ impl eframe::App for NetApp {
                 ui.selectable_value(&mut self.tab, AppTab::Route, "路由与脚本");
                 ui.selectable_value(&mut self.tab, AppTab::Perf, "性能监控");
                 ui.selectable_value(&mut self.tab, AppTab::Weather, "天气");
+                ui.selectable_value(&mut self.tab, AppTab::Sys, "系统监控");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if is_root_shim() {
                         ui.colored_label(ORANGE, "管理员模式");
@@ -987,6 +1159,7 @@ impl eframe::App for NetApp {
                 AppTab::Route => self.ui_route(ui),
                 AppTab::Perf => self.ui_perf(ui),
                 AppTab::Weather => self.ui_weather(ui),
+                AppTab::Sys => self.ui_sys(ui),
             }
         });
 
